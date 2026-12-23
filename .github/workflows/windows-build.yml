@@ -198,6 +198,38 @@ jobs:
           # GITHUB_ENV applies from the next step on.
           ccache --dir "$env:RUNNER_TEMP\ccache" --zero-stats
 
+      # Cargo compiles through sccache, whose objects live inside the compiler
+      # cache's directory: restored, trimmed and saved with it. Without sccache,
+      # or when its server fails, Cargo compiles as usual.
+      - name: Set up sccache for Rust
+        continue-on-error: true
+        env:
+          SCCACHE_VERSION: v0.22.0
+          SCCACHE_SHA256: 4a66f4175d9492f1b8912113713a4656521f90b9b3cd0189e2ce0f5ccd16ce7d
+        run: |
+          $name = "sccache-$env:SCCACHE_VERSION-x86_64-pc-windows-msvc"
+          $archive = "$env:RUNNER_TEMP\sccache.zip"
+          curl.exe --fail --location --retry 3 --no-progress-meter --output $archive `
+            "https://github.com/mozilla/sccache/releases/download/$env:SCCACHE_VERSION/$name.zip"
+          if ($LASTEXITCODE -ne 0) { throw 'cannot download sccache' }
+          $sha = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
+          if ($sha -ne $env:SCCACHE_SHA256) { throw "sccache has sha256 $sha, expected $env:SCCACHE_SHA256" }
+          Expand-Archive $archive "$env:RUNNER_TEMP\sccache"
+          $sccache = "$env:RUNNER_TEMP\sccache\$name\sccache.exe"
+          $settings = @{
+            SCCACHE_DIR = "$env:RUNNER_TEMP\ccache\rust"
+            SCCACHE_CACHE_SIZE = '1G'
+            SCCACHE_IDLE_TIMEOUT = '0'
+            SCCACHE_IGNORE_SERVER_IO_ERROR = '1'
+          }
+          foreach ($setting in $settings.GetEnumerator()) {
+            Set-Item "env:$($setting.Key)" $setting.Value
+            "$($setting.Key)=$($setting.Value)" >> $env:GITHUB_ENV
+          }
+          & $sccache --start-server
+          if ($LASTEXITCODE -ne 0) { throw 'the sccache server did not start' }
+          "RUSTC_WRAPPER=$sccache" >> $env:GITHUB_ENV
+
       # Only main saves the large caches: copies in pull requests' scopes would
       # push the repository past its limit, and GitHub evicts main's.
       - name: Snapshot restored compiler cache
@@ -920,6 +952,13 @@ jobs:
             build/${{ env.PRESET }}/vcpkg-manifest-install.log
           retention-days: 7
           if-no-files-found: ignore
+
+      - name: Report Rust compiler cache
+        if: always() && env.RUSTC_WRAPPER != ''
+        continue-on-error: true
+        run: |
+          & $env:RUSTC_WRAPPER --show-stats
+          & $env:RUSTC_WRAPPER --stop-server | Out-Null
 
       # main saves when its build added at least 32 MiB; otherwise the entry it
       # restored stays.

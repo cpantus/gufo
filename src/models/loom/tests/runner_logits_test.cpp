@@ -2152,27 +2152,48 @@ void TestLockIsFair() {
     });
     CHECK(captured && fake::state().pins == 1, "the row was pinned");
     CHECK(capture == 1, "epochs: " + std::to_string(capture));
-    // A new request renders its prompt, the next turn and the shared prefix
-    // under one hold, then recalls its reasoning state without the lock.
+  }
+  fake::reset();
+}
+
+// Requests are prepared, counted, tokenized and freed while an epoch runs:
+// none of it waits for the epoch in flight.
+void TestPreparesBesideEpochs() {
+  std::cerr << "lock: preparing a request does not wait for an epoch\n";
+  fake::reset();
+  fake::state().script = PeakScript;
+  {
+    Fixture f(false, 2);
     auto request = Fixture::DefaultRequest();
     request.messages.insert(request.messages.begin(),
                             {ext::ChatRole::kSystem, "Be brief."});
-    std::shared_ptr<const ext::TextPromptContext> context;
-    const auto prepare = [&](const LoomSlot&) {
-      auto prepared = f.runner->PreparePrompt(request);
-      (void)f.runner->InitialOutputState(request);
-      // Freeing the request takes the lock again: after the count.
-      context = prepared ? std::move(prepared->context) : nullptr;
+    const auto beside = [&](const char* what, auto work) {
+      bool worked = false;
+      const auto epochs =
+          EpochsBeside(f, 50, [&](const LoomSlot&) { worked = work(); });
+      CHECK(worked, std::string(what) + " returned a result");
+      CHECK(epochs == 0,
+            std::string(what) + " waited: " + std::to_string(epochs));
     };
-    const auto brief = EpochsBeside(f, 50, prepare);
-    CHECK(context != nullptr, "the prompt rendered");
-    CHECK(brief == 1, "epochs: " + std::to_string(brief));
-    context.reset();
-    // A long one lets an epoch run before each of its three renders.
+    const auto prepare = [&] {
+      const auto prepared = f.runner->PreparePrompt(request);
+      (void)f.runner->InitialOutputState(request);
+      return prepared && !prepared->tokens.empty();
+    };
+    beside("a short prompt", prepare);
+    beside("counting", [&] {
+      return f.runner->CountPromptTokens(request).value_or(0) > 0;
+    });
+    beside("a template", [&] {
+      return !f.runner->RenderPrompt(request).value_or("").empty();
+    });
+    beside("tokenizing", [&] {
+      const auto tokens = f.runner->Tokenize("some text");
+      return f.runner->Decode(tokens) == "some text";
+    });
+    beside("the vocabulary", [&] { return f.runner->VocabularySize() > 0; });
     request.messages.back().content = std::string(std::size_t{65} << 10, 'x');
-    const auto extended = EpochsBeside(f, 50, prepare);
-    CHECK(context != nullptr, "the long prompt rendered");
-    CHECK(extended > 1 && extended <= 3, "epochs: " + std::to_string(extended));
+    beside("a long prompt", prepare);
   }
   fake::reset();
 }
@@ -2215,6 +2236,7 @@ void TestFairMutex() {
 int main() {
   TestFairMutex();
   TestLockIsFair();
+  TestPreparesBesideEpochs();
   TestDevicePathUnchanged();
   TestSpeculativeNeedsDrafter();
   TestSpeculativeOff();

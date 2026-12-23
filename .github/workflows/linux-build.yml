@@ -195,6 +195,7 @@ jobs:
         run: |
           set -euo pipefail
           nix build .#default --print-build-logs --cores 4 --max-jobs 1
+          python3 tools/ci/check-release-build.py result/bin
           python3 tools/ci/linux_artifact.py pack --package result \
             --revision "$EXPECTED_REVISION" --output linux-artifacts/candidate
 

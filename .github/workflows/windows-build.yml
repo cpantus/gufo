@@ -101,7 +101,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: gufo-org/gufo
-          ref: main
+          # main's head, or the branch a trial run was started from.
+          ref: ${{ github.sha }}
           path: build/gufo-packaging
           sparse-checkout: |
             tools/windows
@@ -542,7 +543,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'extension dependencies are missing from the vcpkg manifest' }
           # ccache cannot cache objects that write a shared /Zi PDB: embed
           # the debug info in each object instead (/Z7).
-          cmake --preset $env:PRESET -DBUILD_TESTING=ON "-DCMAKE_HIP_COMPILER_ROCM_ROOT=$env:SDK_ROOT" `
+          # The published ZIP ships no assertions or debug checks; the bundle
+          # for Devlab and the CPU checks keep them.
+          $testing = if ($env:GUFO_RELEASE_VERSION -and $env:PRESET -eq 'windows-release') { 'OFF' } else { 'ON' }
+          cmake --preset $env:PRESET "-DBUILD_TESTING=$testing" "-DCMAKE_HIP_COMPILER_ROCM_ROOT=$env:SDK_ROOT" `
             -DCMAKE_POLICY_DEFAULT_CMP0141=NEW -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded `
             -DOpenMP_CXX_LIB_NAMES=libomp "-DOpenMP_libomp_LIBRARY=$PWD/build/openmp/runtime/src/libomp.lib" `
             "-DOpenMP_CXX_INCLUDE_DIR=$PWD/build/openmp/runtime/src" "-DXRT_DIR=$env:XRT_DIR" `
@@ -572,18 +576,31 @@ jobs:
         if: inputs.part == 'bundle'
         timeout-minutes: 75
         run: |
-          $targets = @('gufo', 'gufo-server', 'gpu_queues_test', 'bandwidth_test', 'allocation_benchmark_test')
+          $targets = @('gufo', 'gufo-server')
+          $tests = @('gpu_queues_test', 'bandwidth_test', 'allocation_benchmark_test')
           # Release tags from before the in-tree NPU designs have no such target.
           if (Select-String -Quiet -Pattern 'npu_designs' -Path cmake/GufoNpuDesigns.cmake -ErrorAction SilentlyContinue) {
             # The on-device design checks run in Devlab (devlab-windows.yml).
-            $targets += 'npu_designs', 'npu_device_test', 'npu_bfp_device_test', 'npu_qwen3dec_device_test'
+            $targets += 'npu_designs'
+            $tests += 'npu_device_test', 'npu_bfp_device_test', 'npu_qwen3dec_device_test'
           }
           # The bundle carries the video decoder's CPU test.
           if (Test-Path build/windows-release/gufo-video-libraries.txt) {
-            $targets += 'embedding_gemma2_video_processor_test'
+            $tests += 'embedding_gemma2_video_processor_test'
           }
+          if (-not $env:GUFO_RELEASE_VERSION) { $targets += $tests }
           cmake --build --preset windows-release --parallel $env:NUMBER_OF_PROCESSORS --target @targets
           if ($LASTEXITCODE -ne 0) { throw 'build failed' }
+          if ($env:GUFO_RELEASE_VERSION) {
+            # The programs that check the ZIP exist only in a test build. They
+            # are not shipped, and gufo.exe must stay the release build.
+            $release = (Get-FileHash build/windows-release/gufo.exe).Hash
+            cmake -DBUILD_TESTING=ON build/windows-release
+            if ($LASTEXITCODE -ne 0) { throw 'test configure failed' }
+            cmake --build --preset windows-release --parallel $env:NUMBER_OF_PROCESSORS --target @tests
+            if ($LASTEXITCODE -ne 0) { throw 'test build failed' }
+            if ((Get-FileHash build/windows-release/gufo.exe).Hash -ne $release) { throw 'the test build replaced gufo.exe' }
+          }
           ccache --show-stats
 
       # Lay out the library as the Nix package does (.devops/nix/hrx/loom-runtime.nix).
@@ -849,6 +866,8 @@ jobs:
           }
           python "$env:GUFO_PACKAGING_ROOT/tools/windows/check_bundle.py" $extracted
           if ($LASTEXITCODE -ne 0) { throw 'release ZIP has unshipped DLL dependencies' }
+          python "$env:GUFO_PACKAGING_ROOT/tools/ci/check-release-build.py" "$extracted/gufo.exe"
+          if ($LASTEXITCODE -ne 0) { throw 'release ZIP ships a test build' }
           # Use an external CPU harness beside the extracted release DLLs.
           # Tests and fixtures stay out of the published ZIP.
           if (Test-Path "$bundle/embedding_gemma2_video_processor_test.exe") {

@@ -181,6 +181,7 @@ struct InferenceBackend::Impl {
     std::vector<std::string> extra_model_ids;
     SamplingDefaults sampling_defaults;
     std::uint32_t max_context{0};
+    std::optional<std::uint32_t> draft_limit;
     bool supports_images{false};
     ReasoningOptions reasoning_defaults;
     std::string model_path;
@@ -701,6 +702,7 @@ bool InferenceBackend::load(std::shared_ptr<ext::TextModelRunner> runner,
     new_state->supports_images = desc.capabilities.supports_vision;
     new_state->model_id = desc.model_id;
     new_state->max_context = desc.max_context;
+    new_state->draft_limit = desc.draft_limit;
 #if defined(GUFO_HAS_TP2)
     std::shared_ptr<TpMirroredRunner> tp_runner;
     if (const auto pair = impl_->tp_pair) {
@@ -1169,6 +1171,11 @@ InferenceBackend::RequestCapabilities InferenceBackend::request_capabilities()
 std::uint32_t InferenceBackend::max_context() const {
   const auto state = impl_->Snapshot();
   return state != nullptr ? state->max_context : 0;
+}
+
+std::optional<std::uint32_t> InferenceBackend::draft_limit() const {
+  const auto state = impl_->Snapshot();
+  return state != nullptr ? state->draft_limit : std::nullopt;
 }
 
 std::vector<InferenceBackend::SessionState> InferenceBackend::session_states()

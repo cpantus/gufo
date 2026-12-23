@@ -1,0 +1,89 @@
+name: Rust cache probe
+on:
+  push:
+    branches: [ ci-rust-probe ]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up the MSVC x64 environment
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'no Visual Studio installation with the x64 VC toolset was found' }
+          $bat = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $before = @{}
+          foreach ($line in (cmd /s /c 'set')) {
+            if ($line -match '^([^=]+)=(.*)$') { $before[$Matches[1]] = $Matches[2] }
+          }
+          foreach ($line in (cmd /s /c "call `"$bat`" >NUL 2>&1 && set")) {
+            if ($line -notmatch '^([^=]+)=(.*)$') { continue }
+            if ($before.ContainsKey($Matches[1]) -and $before[$Matches[1]] -eq $Matches[2]) { continue }
+            "$($Matches[1])=$($Matches[2])" >> $env:GITHUB_ENV
+          }
+
+      # Cargo compiles through sccache, whose objects live inside the compiler
+      # cache's directory: restored, trimmed and saved with it. Without sccache,
+      # or when its server fails, Cargo compiles as usual.
+      - name: Set up sccache for Rust
+        continue-on-error: true
+        env:
+          SCCACHE_VERSION: v0.22.0
+          SCCACHE_SHA256: 4a66f4175d9492f1b8912113713a4656521f90b9b3cd0189e2ce0f5ccd16ce7d
+        run: |
+          $name = "sccache-$env:SCCACHE_VERSION-x86_64-pc-windows-msvc"
+          $archive = "$env:RUNNER_TEMP\sccache.zip"
+          curl.exe --fail --location --retry 3 --no-progress-meter --output $archive `
+            "https://github.com/mozilla/sccache/releases/download/$env:SCCACHE_VERSION/$name.zip"
+          if ($LASTEXITCODE -ne 0) { throw 'cannot download sccache' }
+          $sha = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
+          if ($sha -ne $env:SCCACHE_SHA256) { throw "sccache has sha256 $sha, expected $env:SCCACHE_SHA256" }
+          Expand-Archive $archive "$env:RUNNER_TEMP\sccache"
+          $sccache = "$env:RUNNER_TEMP\sccache\$name\sccache.exe"
+          $settings = @{
+            SCCACHE_DIR = "$env:RUNNER_TEMP\ccache\rust"
+            SCCACHE_CACHE_SIZE = '1G'
+            SCCACHE_IDLE_TIMEOUT = '0'
+            SCCACHE_IGNORE_SERVER_IO_ERROR = '1'
+          }
+          foreach ($setting in $settings.GetEnumerator()) {
+            Set-Item "env:$($setting.Key)" $setting.Value
+            "$($setting.Key)=$($setting.Value)" >> $env:GITHUB_ENV
+          }
+          & $sccache --start-server
+          if ($LASTEXITCODE -ne 0) { throw 'the sccache server did not start' }
+          "RUSTC_WRAPPER=$sccache" >> $env:GITHUB_ENV
+
+      - name: Measure
+        run: |
+          $wrapper = $env:RUSTC_WRAPPER
+          if (-not $wrapper) { throw 'sccache was not set up' }
+          cargo fetch --locked
+          function Pass($label, $cached) {
+            $env:RUSTC_WRAPPER = if ($cached) { $wrapper } else { '' }
+            $env:CARGO_TARGET_DIR = "$PWD\build\windows-cpu-test\src\platform\ffi\rust_bundle\cargo"
+            if (Test-Path $env:CARGO_TARGET_DIR) { Remove-Item -Recurse -Force $env:CARGO_TARGET_DIR }
+            if ($cached) { & $wrapper --zero-stats | Out-Null }
+            $build = Measure-Command { cargo build --profile checked --locked -p gufo-rust 2>&1 | Out-Host }
+            if ($LASTEXITCODE -ne 0) { throw "$label build failed" }
+            $tests = Measure-Command { cargo test --workspace --locked --profile checked --no-run --exclude gufo-audio-decode --exclude gufo-rust 2>&1 | Out-Host }
+            if ($LASTEXITCODE -ne 0) { throw "$label tests failed" }
+            "RESULT {0}: build {1:N0} s, test binaries {2:N0} s" -f $label, $build.TotalSeconds, $tests.TotalSeconds | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+            if ($cached) { & $wrapper --show-stats }
+          }
+          Pass 'no sccache' $false
+          Pass 'cold' $true
+          "RESULT size {0:N0} MB" -f ((Get-ChildItem -Recurse -File $env:SCCACHE_DIR | Measure-Object Length -Sum).Sum / 1e6)
+          Pass 'warm' $true
+          Get-ChildItem -Recurse -File $env:SCCACHE_DIR | ForEach-Object { Set-Content $_.FullName 'broken' }
+          Pass 'corrupt cache' $true
+          & $wrapper --stop-server | Out-Null
+          $env:SCCACHE_DIR = 'Z:\missing'
+          Pass 'no cache directory' $true
